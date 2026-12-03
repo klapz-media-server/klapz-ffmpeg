@@ -21,6 +21,7 @@
 
 #include "libavutil/avstring.h"
 #include "libavutil/bprint.h"
+#include "libavutil/dovi_meta.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/rational.h"
@@ -61,6 +62,54 @@ static void set_vp9_codec_str(void *logctx, const AVCodecParameters *par,
     }
 }
 
+/**
+ * The header byte of the first NAL unit in Annex B data whose header byte,
+ * masked, is the one sought, with at least min_size bytes past it; NULL when
+ * there is none. Parameter sets need not come first: an access unit
+ * delimiter or an SEI may precede them.
+ */
+static const uint8_t *find_annexb_nal(const uint8_t *data, int size,
+                                      uint8_t mask, uint8_t type, int min_size)
+{
+    const uint8_t *end = data + size;
+    const uint8_t *nal = ff_nal_find_startcode(data, end);
+
+    for (;;) {
+        /* past the zeros and the one of the start code */
+        while (nal < end && !*(nal++));
+        if (nal == end)
+            return NULL;
+        if ((*nal & mask) == type && end - nal > min_size)
+            return nal;
+        nal = ff_nal_find_startcode(nal, end);
+    }
+}
+
+/**
+ * From the twelve bytes of a profile_tier_level, laid out alike in hvcC and
+ * in an SPS: profile space, tier and profile, compatibility flags, constraint
+ * flags, level.
+ */
+static void set_hevc_codec_str(AVBPrint *out, uint32_t tag, const uint8_t *ptl)
+{
+    uint32_t flags = AV_RB32(ptl + 1), reversed = 0;
+    int space = ptl[0] >> 6, last = 10, i;
+
+    for (i = 0; i < 32; i++)
+        if (flags & (1U << i))
+            reversed |= 1U << (31 - i);
+    av_bprintf(out, "%s.", av_fourcc2str(tag));
+    if (space)
+        av_bprint_chars(out, 'A' + space - 1, 1);
+    av_bprintf(out, "%d.%x.%c%d", ptl[0] & 0x1f, reversed,
+               ptl[0] & 0x20 ? 'H' : 'L', ptl[11]);
+    /* trailing zero bytes of the constraint flags are left out */
+    while (last >= 5 && !ptl[last])
+        last--;
+    for (i = 5; i <= last; i++)
+        av_bprintf(out, ".%02X", ptl[i]);
+}
+
 int ff_make_codec_str(void *logctx, const AVCodecParameters *par,
                       const AVRational *frame_rate, struct AVBPrint *out)
 {
@@ -79,128 +128,82 @@ int ff_make_codec_str(void *logctx, const AVCodecParameters *par,
 
     if (par->codec_id == AV_CODEC_ID_H264) {
         // RFC 6381
-        uint8_t *data = par->extradata;
-        if (data) {
-            const uint8_t *p;
+        const uint8_t *data = par->extradata;
+        const uint8_t *sps = NULL, *nal;
+        const char *tag = par->codec_tag == MKTAG('a','v','c','3') ? "avc3" : "avc1";
 
-            if (AV_RB32(data) == 0x01 && (data[4] & 0x1F) == 7)
-                p = &data[5];
-            else if (AV_RB24(data) == 0x01 && (data[3] & 0x1F) == 7)
-                p = &data[4];
-            else if (data[0] == 0x01)  /* avcC */
-                p = &data[1];
-            else
-                return AVERROR(EINVAL);
-            av_bprintf(out, "avc1.%02x%02x%02x", p[0], p[1], p[2]);
+        if (data && par->extradata_size >= 4 && data[0] == 0x01)  /* avcC */
+            sps = &data[1];
+        else if (data && (nal = find_annexb_nal(data, par->extradata_size, 0x1f, 7, 3)))
+            sps = nal + 1;
+        if (sps) {
+            av_bprintf(out, "%s.%02x%02x%02x", tag, sps[0], sps[1], sps[2]);
+        } else if (par->profile != AV_PROFILE_UNKNOWN && par->level != AV_LEVEL_UNKNOWN) {
+            /* No SPS before the first packet, as in some MPEG-TS: the
+             * constraint flags are known only as the profile carries them. */
+            av_bprintf(out, "%s.%02x%02x%02x", tag, par->profile & 0xff,
+                       (par->profile & AV_PROFILE_H264_CONSTRAINED ? 0x40 : 0) |
+                       (par->profile & AV_PROFILE_H264_INTRA ? 0x10 : 0),
+                       par->level & 0xff);
         } else {
             return AVERROR(EINVAL);
         }
     } else if (par->codec_id == AV_CODEC_ID_HEVC) {
-        // 3GPP TS 26.244
-        uint8_t *data = par->extradata;
-        int profile = AV_PROFILE_UNKNOWN;
-        uint32_t profile_compatibility = AV_PROFILE_UNKNOWN;
-        char tier = 0;
-        int level = AV_LEVEL_UNKNOWN;
-        char constraints[8] = "";
+        // ISO/IEC 14496-15, Annex E
+        const uint8_t *data = par->extradata;
+        const AVPacketSideData *dovi_side = av_packet_side_data_get(par->coded_side_data,
+                                                                    par->nb_coded_side_data,
+                                                                    AV_PKT_DATA_DOVI_CONF);
+        uint32_t tag = par->codec_tag == MKTAG('h','v','c','1') ?
+                       MKTAG('h','v','c','1') : MKTAG('h','e','v','1');
 
-        /* hvcC (ISO/IEC 14496-15, 8.3.3.1), as Matroska and MP4 carry it,
-         * where no start code precedes the SPS: it holds every field of the
-         * string itself. The sample entry is hev1 unless the stream says hvc1,
-         * as the mov muxer writes it. */
-        if (data && par->extradata_size >= 13 && data[0] == 1) {
-            uint32_t tag = par->codec_tag == MKTAG('h','v','c','1') ?
-                           MKTAG('h','v','c','1') : MKTAG('h','e','v','1');
-            uint32_t flags = AV_RB32(data + 2), reversed = 0;
-            int space = data[1] >> 6, last = 11;
-
-            for (i = 0; i < 32; i++)
-                if (flags & (1U << i))
-                    reversed |= 1U << (31 - i);
-            av_bprintf(out, "%s.", av_fourcc2str(tag));
-            if (space)
-                av_bprint_chars(out, 'A' + space - 1, 1);
-            av_bprintf(out, "%d.%x.%c%d", data[1] & 0x1f, reversed,
-                       data[1] & 0x20 ? 'H' : 'L', data[12]);
-            /* trailing zero bytes of the constraint flags are left out */
-            while (last >= 6 && !data[last])
-                last--;
-            for (i = 6; i <= last; i++)
-                av_bprintf(out, ".%02X", data[i]);
+        /* The sample entry the mov muxer writes, which the string names:
+         * hev1 unless the stream is tagged otherwise. */
+        if ((par->codec_tag == MKTAG('d','v','h','1') ||
+             par->codec_tag == MKTAG('d','v','h','e')) && dovi_side) {
+            const AVDOVIDecoderConfigurationRecord *dovi =
+                (const AVDOVIDecoderConfigurationRecord *)dovi_side->data;
+            av_bprintf(out, "%s.%02d.%02d", av_fourcc2str(par->codec_tag),
+                       dovi->dv_profile, dovi->dv_level);
             return 0;
         }
 
-        if (par->profile != AV_PROFILE_UNKNOWN)
-            profile = par->profile;
-        if (par->level != AV_LEVEL_UNKNOWN)
-            level = par->level;
+        if (data && par->extradata_size >= 13 && data[0] == 1) {
+            /* hvcC, as Matroska and MP4 carry it */
+            set_hevc_codec_str(out, tag, &data[1]);
+        } else if (data) {
+            /* Annex B, as MPEG-TS carries it: the SPS follows the VPS */
+            const uint8_t *nal = find_annexb_nal(data, par->extradata_size, 0x7e, 33 << 1, 14);
+            const uint8_t *end = data + par->extradata_size;
+            uint8_t *rbsp;
+            int rbsp_size;
 
-        /* check the boundary of data which from current position is small than extradata_size */
-        while (data && (data - par->extradata + 19) < par->extradata_size) {
-            /* get HEVC SPS NAL and seek to profile_tier_level */
-            if (!(data[0] | data[1] | data[2]) && data[3] == 1 && ((data[4] & 0x7E) == 0x42)) {
-                uint8_t *rbsp_buf;
-                int remain_size = 0;
-                int rbsp_size = 0;
-                uint32_t profile_compatibility_flags = 0;
-                uint8_t high_nibble = 0;
-                /* skip start code + nalu header */
-                data += 6;
-                /* process by reference General NAL unit syntax */
-                remain_size = par->extradata_size - (data - par->extradata);
-                rbsp_buf = ff_nal_unit_extract_rbsp(data, remain_size, &rbsp_size, 0);
-                if (!rbsp_buf)
-                    return AVERROR(EINVAL);
-                if (rbsp_size < 13) {
-                    av_freep(&rbsp_buf);
-                    break;
-                }
-                /* skip sps_video_parameter_set_id   u(4),
-                 *      sps_max_sub_layers_minus1    u(3),
-                 *  and sps_temporal_id_nesting_flag u(1)
-                 *
-                 * TIER represents the general_tier_flag, with 'L' indicating the flag is 0,
-                 * and 'H' indicating the flag is 1
-                 */
-                tier = (rbsp_buf[1] & 0x20) == 0 ? 'L' : 'H';
-                profile = rbsp_buf[1] & 0x1f;
-                /* PROFILE_COMPATIBILITY is general_profile_compatibility_flags, but in reverse bit order,
-                 * in a hexadecimal representation (leading zeroes may be omitted).
-                 */
-                profile_compatibility_flags = AV_RB32(rbsp_buf + 2);
-                /* revise these bits to get the profile compatibility value */
-                profile_compatibility_flags = ((profile_compatibility_flags & 0x55555555U) << 1) | ((profile_compatibility_flags >> 1) & 0x55555555U);
-                profile_compatibility_flags = ((profile_compatibility_flags & 0x33333333U) << 2) | ((profile_compatibility_flags >> 2) & 0x33333333U);
-                profile_compatibility_flags = ((profile_compatibility_flags & 0x0F0F0F0FU) << 4) | ((profile_compatibility_flags >> 4) & 0x0F0F0F0FU);
-                profile_compatibility_flags = ((profile_compatibility_flags & 0x00FF00FFU) << 8) | ((profile_compatibility_flags >> 8) & 0x00FF00FFU);
-                profile_compatibility = (profile_compatibility_flags << 16) | (profile_compatibility_flags >> 16);
-                /* skip 8 + 8 + 32
-                 * CONSTRAINTS is a hexadecimal representation of the general_constraint_indicator_flags.
-                 * each byte is separated by a '.', and trailing zero bytes may be omitted.
-                 * drop the trailing zero bytes refer to ISO/IEC14496-15.
-                 */
-                high_nibble = rbsp_buf[7] >> 4;
-                snprintf(constraints, sizeof(constraints),
-                         high_nibble ? "%02x.%x" : "%02x",
-                         rbsp_buf[6], high_nibble);
-                /* skip 8 + 8 + 32 + 4 + 43 + 1 bit */
-                level = rbsp_buf[12];
-                av_freep(&rbsp_buf);
-                break;
+            if (!nal)
+                goto from_parameters;
+            rbsp = ff_nal_unit_extract_rbsp(nal + 2, end - nal - 2, &rbsp_size, 0);
+            if (!rbsp)
+                return AVERROR(ENOMEM);
+            if (rbsp_size < 13) {
+                av_freep(&rbsp);
+                goto from_parameters;
             }
-            data++;
+            /* past sps_video_parameter_set_id, sps_max_sub_layers_minus1 and
+             * sps_temporal_id_nesting_flag, profile_tier_level as in hvcC */
+            set_hevc_codec_str(out, tag, &rbsp[1]);
+            av_freep(&rbsp);
+        } else {
+            goto from_parameters;
         }
-        if (par->codec_tag == MKTAG('h','v','c','1') &&
-            profile != AV_PROFILE_UNKNOWN &&
-            profile_compatibility != AV_PROFILE_UNKNOWN &&
-            tier != 0 &&
-            level != AV_LEVEL_UNKNOWN &&
-            constraints[0] != '\0') {
-            av_bprintf(out, "%s.%d.%x.%c%d.%s",
-                       av_fourcc2str(par->codec_tag), profile,
-                       profile_compatibility, tier, level, constraints);
-        } else
+        return 0;
+
+from_parameters:
+        /* No parameter set before the first packet: the main tier, the
+         * profile compatible with itself alone, no constraint flag known. */
+        if (par->profile == AV_PROFILE_UNKNOWN || par->level == AV_LEVEL_UNKNOWN ||
+            par->profile < 1 || par->profile > 31)
             return AVERROR(EINVAL);
+        av_bprintf(out, "%s.%d.%x.L%d", av_fourcc2str(tag), par->profile,
+                   1U << par->profile, par->level);
     } else if (par->codec_id == AV_CODEC_ID_LCEVC) {
         LCEVCDecoderConfigurationRecord lvcc;
         int err;
