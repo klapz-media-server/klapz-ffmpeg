@@ -1977,7 +1977,14 @@ static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
     */
     tag = av_dict_get(st->metadata, "language", NULL, 0);
     tag2 = av_dict_get(st->metadata, "languageISO639", NULL, 0);
-    if (tag && tag->value[0])
+    if (IS_WEBM(mkv))
+    {
+      // WebM has no LanguageBCP47, and browsers refuse a track carrying one.
+      const AVDictionaryEntry *iso639 = tag2 && tag2->value[0] ? tag2 : tag;
+      put_ebml_string(pb, MATROSKA_ID_TRACKLANGUAGE,
+                      iso639 && iso639->value[0] ? iso639->value : "und");
+    }
+    else if (tag && tag->value[0])
     {
       put_ebml_string(pb, MATROSKA_ID_TRACKLANGUAGEBCP47, tag->value);
       if (tag2 && tag2->value[0])
