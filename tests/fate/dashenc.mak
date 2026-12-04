@@ -43,5 +43,14 @@ fate-dash-big-init: tests/data/dash_big_init.mpd
 fate-dash-big-init: CLEANFILES = tests/data/dash_big_init.mpd tests/data/dash_big_init.m3u8 tests/data/dash_big_init.mp4 tests/data/dash_big_init_*.m4s
 fate-dash-big-init: CMD = framecrc -i $(TARGET_PATH)/tests/data/dash_big_init.mpd -map 0:a:99 -c copy
 
+tests/data/dash_webm.mpd: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -loglevel error 	-filter_complex "aevalsrc=sin(2*PI*440*t)|sin(2*PI*660*t):d=3:s=44100" 	-codec:a vorbis -strict experimental -bitexact -f dash -dash_segment_type webm -seg_duration 1 	-init_seg_name dash_webm_init.webm -media_seg_name 'dash_webm_$$Number$$.webm' 	$(TARGET_PATH)/tests/data/dash_webm.mpd
+
+# The init segment is flushed before any packet is muxed.
+FATE_DASHENC_LAVFI-$(call ALLYES, AEVALSRC_FILTER ARESAMPLE_FILTER VORBIS_ENCODER DASH_MUXER WEBM_MUXER MATROSKA_DEMUXER VORBIS_DECODER CONCAT_PROTOCOL FILE_PROTOCOL FRAMECRC_MUXER PIPE_PROTOCOL) += fate-dash-webm
+fate-dash-webm: tests/data/dash_webm.mpd
+fate-dash-webm: CLEANFILES = tests/data/dash_webm.mpd tests/data/dash_webm_*.webm
+fate-dash-webm: CMD = framecrc -i "concat:$(TARGET_PATH)/tests/data/dash_webm_init.webm|$(TARGET_PATH)/tests/data/dash_webm_1.webm" -c copy
+
 FATE_FFMPEG += $(FATE_DASHENC_LAVFI-yes)
 fate-dashenc: $(FATE_DASHENC_LAVFI-yes)

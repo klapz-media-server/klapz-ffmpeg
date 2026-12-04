@@ -1294,6 +1294,12 @@ int av_write_frame(AVFormatContext *s, AVPacket *in)
 
     if (!in) {
         if (ffofmt(s->oformat)->flags_internal & FF_OFMT_FLAG_ALLOW_FLUSH) {
+            // PLEX: a flush ends what was written so far, the header included:
+            // one delayed until the first packet is written now, or the muxer
+            // would flush a state its header never set up (the DASH muxer
+            // flushes a WebM init segment before any packet).
+            if ((ret = write_header(s)) < 0)
+                return ret;
             ret = ffofmt(s->oformat)->write_packet(s, NULL);
             flush_if_needed(s);
             if (ret >= 0 && s->pb && s->pb->error < 0)

@@ -406,10 +406,23 @@ FATE_MATROSKA_CHAPTER_TITLES-$(call DEMDEC, MATROSKA) += fate-matroska-chapter-t
 fate-matroska-chapter-titles: CMD = probechapters $(TARGET_PATH)/tests/data/fate/matroska-chapter-titles.mkv
 fate-matroska-chapter-titles: tests/data/fate/matroska-chapter-titles.mkv
 
+# WebM has no LanguageBCP47, and browsers refuse a track carrying one: a WebM
+# track writes its language in Language alone, its ISO 639-2 code first.
+FATE_MATROSKA_WEBM_LANGUAGE-$(call ALLYES, FILE_PROTOCOL AEVALSRC_FILTER ARESAMPLE_FILTER \
+                                           VORBIS_ENCODER WEBM_MUXER MATROSKA_DEMUXER) \
+                            += fate-webm-track-language
+fate-webm-track-language: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -nostats -bitexact -filter_complex aevalsrc=0|0:d=0.1:s=44100 \
+   -c:a vorbis -strict experimental -metadata:s:a language=fr-CA \
+   -metadata:s:a languageISO639=fra -f webm -y" \
+  "ffprobe${PROGSUF}${EXESUF} -v error -bitexact \
+   -show_entries stream_tags=language,languageISO639 -of default=nw=1" webm
+fate-webm-track-language: CMP = diff
+
 FATE_SAMPLES_AVCONV += $(FATE_MATROSKA-yes)
 FATE_FFPROBE += $(FATE_MATROSKA_CHAPTER_TITLES-yes)
 FATE_SAMPLES_FFPROBE += $(FATE_MATROSKA_FFPROBE-yes)
 FATE_SAMPLES_FFMPEG_FFPROBE += $(FATE_MATROSKA_FFMPEG_FFPROBE-yes)
-FATE_FFMPEG_FFPROBE += $(FATE_MATROSKA_STEREO3D-yes)
+FATE_FFMPEG_FFPROBE += $(FATE_MATROSKA_STEREO3D-yes) $(FATE_MATROSKA_WEBM_LANGUAGE-yes)
 
-fate-matroska: $(FATE_MATROSKA-yes) $(FATE_MATROSKA_CHAPTER_TITLES-yes) $(FATE_MATROSKA_FFPROBE-yes) $(FATE_MATROSKA_FFMPEG_FFPROBE-yes) $(FATE_MATROSKA_STEREO3D-yes)
+fate-matroska: $(FATE_MATROSKA-yes) $(FATE_MATROSKA_CHAPTER_TITLES-yes) $(FATE_MATROSKA_FFPROBE-yes) $(FATE_MATROSKA_FFMPEG_FFPROBE-yes) $(FATE_MATROSKA_STEREO3D-yes) $(FATE_MATROSKA_WEBM_LANGUAGE-yes)
